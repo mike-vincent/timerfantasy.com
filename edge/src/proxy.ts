@@ -50,17 +50,64 @@ async function withMcpEntry(site: AgentSite, res: Response, path: string): Promi
   return new Response(JSON.stringify(doc, null, 2), { headers: { 'Content-Type': 'application/json; charset=utf-8', ...CATALOG_HEADERS } });
 }
 
+// Non-HTML machine/discovery files that search engines should fetch but not index as web pages.
+const NOINDEX_PATHS = new Set(['/app.json', '/sitemap.xml', '/openapi.json', '/llms.txt', '/auth.md']);
+
+async function weakSha256Etag(bytes: ArrayBuffer): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  const hex = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+  return `W/"${hex.slice(0, 24)}"`;
+}
+
+function etagMatches(ifNoneMatch: string | null, etag: string): boolean {
+  const raw = (ifNoneMatch || '').trim();
+  if (!raw || !etag) return false;
+  if (raw === '*') return true;
+  const target = etag.replace(/^W\//, '');
+  return raw.split(',').some((p) => p.trim().replace(/^W\//, '') === target);
+}
+
+function appendVary(headers: Headers, tokens: string[]): void {
+  const existing = (headers.get('Vary') || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const lower = new Set(existing.map((s) => s.toLowerCase()));
+  for (const t of tokens) {
+    if (!lower.has(t.toLowerCase())) {
+      existing.push(t);
+      lower.add(t.toLowerCase());
+    }
+  }
+  if (existing.length) headers.set('Vary', existing.join(', '));
+}
+
 export async function serveEdge(site: AgentSite, request: Request): Promise<Response> {
   const url = new URL(request.url);
+  if (url.protocol !== 'https:' || url.hostname !== 'timerfantasy.com') {
+    return new Response(null, {
+      status: 301,
+      headers: { Location: `https://timerfantasy.com${url.pathname}${url.search}`, 'Cache-Control': 'public, max-age=86400' },
+    });
+  }
   const path = url.pathname.replace(/\/+$/, '') || '/';
   if (DYNAMIC.has(path) || path.startsWith('/oauth/')) {
     const hit = await agentRoute(site, request);
-    if (hit) return hit;
+    if (hit) {
+      const out = new Response(hit.body, hit);
+      if (hit.status < 400) out.headers.set('X-Robots-Tag', 'noindex');
+      return out;
+    }
   }
-  const read = request.method === 'GET' || request.method === 'HEAD';
+  const isHead = request.method === 'HEAD';
+  const read = request.method === 'GET' || isHead;
   if (read && (path === '/.well-known/api-catalog' || path === '/.well-known/ai-catalog.json')) {
     const res = await fetch(new Request(url.toString(), { headers: { Accept: 'application/json' } }));
-    if (res.ok) return withMcpEntry(site, res, path);
+    if (res.ok) {
+      const out = await withMcpEntry(site, res, path);
+      out.headers.set('X-Robots-Tag', 'noindex');
+      return out;
+    }
     return res;
   }
   if (read && wantsMarkdown(request.headers.get('accept'))) {
@@ -69,16 +116,37 @@ export async function serveEdge(site: AgentSite, request: Request): Promise<Resp
       return markdown(htmlToMarkdown(await res.text(), url.toString()), request.method);
     }
   }
-  const res = await fetch(request);
-  if (!(res.headers.get('content-type') || '').includes('text/html')) return res;
-  const out = new Response(res.body, res);
-  out.headers.append('Link', linkHeader());
-  out.headers.append('Vary', 'Accept');
+  const upstreamReq = isHead && !NOINDEX_PATHS.has(path) && !path.startsWith('/.well-known/')
+    ? new Request(url.toString(), { method: 'GET', headers: request.headers })
+    : request;
+  const res = await fetch(upstreamReq);
+  if (NOINDEX_PATHS.has(path) || path.startsWith('/.well-known/')) {
+    const out = new Response(res.body, res);
+    out.headers.set('X-Robots-Tag', 'noindex');
+    return out;
+  }
+  if (!read || res.status !== 200 || !(res.headers.get('content-type') || '').includes('text/html')) return res;
+  const buf = await res.arrayBuffer();
+  const etag = await weakSha256Etag(buf);
+  const headers = new Headers(res.headers);
+  headers.set('ETag', etag);
+  headers.append('Link', linkHeader());
+  appendVary(headers, ['Accept', 'Accept-Encoding']);
   // no-transform keeps Cloudflare from injecting scripts (Bot Fight Mode,
-  // Rocket Loader, email obfuscation) that would cost PageSpeed points.
-  const cc = out.headers.get('Cache-Control');
-  if (!cc?.includes('no-transform')) out.headers.set('Cache-Control', cc ? `${cc}, no-transform` : 'no-transform');
-  return out;
+  // Web Analytics auto_install, Rocket Loader, email obfuscation).
+  const cc = headers.get('Cache-Control');
+  if (!cc?.includes('no-transform')) headers.set('Cache-Control', cc ? `${cc}, no-transform` : 'public, max-age=300, no-transform');
+  if (etagMatches(request.headers.get('if-none-match'), etag)) {
+    headers.delete('Content-Length');
+    return new Response(null, { status: 304, headers });
+  }
+  if (!headers.has('Content-Encoding')) {
+    const cf = (request as { cf?: { clientAcceptEncoding?: string } }).cf;
+    const accept = cf?.clientAcceptEncoding ?? request.headers.get('accept-encoding') ?? '';
+    const encoding = /\bbr\b/.test(accept) ? 'br' : /\bgzip\b/.test(accept) ? 'gzip' : '';
+    if (encoding) headers.set('Content-Encoding', encoding);
+  }
+  return new Response(isHead ? null : buf, { status: 200, headers });
 }
 
 export { serverCard };
